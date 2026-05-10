@@ -536,7 +536,7 @@ def fetch_hackernews() -> list[dict]:
 
 def post_ingest(posts: list[dict]) -> dict:
 
-    """Manda lote pro Fly em chunks de 500."""
+    """Manda lote pro Fly em chunks · timeout amplo + chunk menor pra evitar timeout."""
 
     total_inseridos = 0
 
@@ -544,7 +544,27 @@ def post_ingest(posts: list[dict]) -> dict:
 
     total_com_ticker = 0
 
-    chunks = [posts[i:i+500] for i in range(0, len(posts), 500)]
+    total_descartados = 0
+
+    # Filtra ts antigos no cliente também · evita transferência inútil
+
+    corte = int(time.time()) - 7 * 86400
+
+    posts_filtrados = [p for p in posts if int(p.get('ts') or 0) >= corte]
+
+    descartados_cliente = len(posts) - len(posts_filtrados)
+
+    if descartados_cliente:
+
+        print(f"  Filtro local: descartou {descartados_cliente} posts > 7d")
+
+
+
+    CHUNK_SIZE = 200  # menor que 500 pra POST não estourar timeout
+
+    TIMEOUT = 180     # 3 min · ingest pode demorar com 200 posts em chunk
+
+    chunks = [posts_filtrados[i:i+CHUNK_SIZE] for i in range(0, len(posts_filtrados), CHUNK_SIZE)]
 
     for i, chunk in enumerate(chunks):
 
@@ -570,23 +590,49 @@ def post_ingest(posts: list[dict]) -> dict:
 
         )
 
-        try:
+        # Retry com backoff em caso de timeout
 
-            with urllib.request.urlopen(req, timeout=60) as r:
+        sucesso = False
 
-                resp = json.loads(r.read().decode("utf-8"))
+        for tentativa in range(3):
 
-            print(f"  chunk {i+1}/{len(chunks)}: recebidos={resp.get('recebidos')} inseridos={resp.get('inseridos')} com_ticker={resp.get('com_ticker')}")
+            try:
 
-            total_inseridos += resp.get("inseridos", 0)
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
 
-            total_recebidos += resp.get("recebidos", 0)
+                    resp = json.loads(r.read().decode("utf-8"))
 
-            total_com_ticker += resp.get("com_ticker", 0)
+                desc_ant = resp.get('descartados_antigos', 0)
 
-        except Exception as e:
+                print(f"  chunk {i+1}/{len(chunks)}: recebidos={resp.get('recebidos')} inseridos={resp.get('inseridos')} com_ticker={resp.get('com_ticker')} antigos={desc_ant}")
 
-            print(f"  ERRO chunk {i+1}: {e}")
+                total_inseridos += resp.get("inseridos", 0)
+
+                total_recebidos += resp.get("recebidos", 0)
+
+                total_com_ticker += resp.get("com_ticker", 0)
+
+                total_descartados += desc_ant
+
+                sucesso = True
+
+                break
+
+            except Exception as e:
+
+                if tentativa < 2:
+
+                    print(f"  chunk {i+1}/{len(chunks)} tentativa {tentativa+1} falhou: {e} · retry em 5s")
+
+                    time.sleep(5)
+
+                else:
+
+                    print(f"  ERRO chunk {i+1} após 3 tentativas: {e}")
+
+        if not sucesso:
+
+            time.sleep(2)  # cool down
 
     return {
 
@@ -595,6 +641,10 @@ def post_ingest(posts: list[dict]) -> dict:
         "inseridos": total_inseridos,
 
         "com_ticker": total_com_ticker,
+
+        "descartados_servidor": total_descartados,
+
+        "descartados_cliente": descartados_cliente,
 
     }
 
@@ -741,6 +791,8 @@ def main():
     print(f"Inseridos (novos): {resultado['inseridos']}")
 
     print(f"Com ticker: {resultado['com_ticker']}")
+
+    print(f"Descartados antigos (cliente+servidor): {resultado.get('descartados_cliente',0)} + {resultado.get('descartados_servidor',0)}")
 
     sys.exit(0)
 
